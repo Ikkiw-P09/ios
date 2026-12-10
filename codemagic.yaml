@@ -8,17 +8,12 @@ workflows:
       vars:
         TARGET_IOS: "18.0"
     scripts:
-      - name: Patch Target, Fix Membership, Compat iOS 18, Archive & Package IPA
+      - name: Patch Target, Merge NPC, Compat iOS 18, Archive & Package IPA
         script: |
           set -eo pipefail
-          {
-            echo "Target iOS: $TARGET_IOS"
-            echo "--- FIND FILE ---"
-            find . -iname "*NowPlayingBottomControls*"
-          } > diag.txt
 
-          python3 - <<'EOF' >> diag.txt
-          import os, re, glob, shutil, json, subprocess, zlib, struct, uuid
+          python3 - <<'EOF'
+          import os, re, glob, shutil, json, subprocess, zlib, struct
 
           pbx_path = "SwingMusicApp.xcodeproj/project.pbxproj"
           with open(pbx_path, "r", encoding="utf-8") as f:
@@ -27,32 +22,7 @@ workflows:
           target_ios = os.environ["TARGET_IOS"]
           text = re.sub(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", f"IPHONEOS_DEPLOYMENT_TARGET = {target_ios};", text)
 
-          # Debug & fix NowPlayingBottomControls.swift membership
-          npc_file_ref = re.search(r"([A-F0-9]{24})\s*/\*\s*NowPlayingBottomControls\.swift\s*\*/\s*=\s*\{\s*isa = PBXFileReference;", text)
-          print("npc_file_ref:", npc_file_ref.group(1) if npc_file_ref else None)
-
-          targets = list(re.finditer(r"([A-F0-9]{24})\s*/\*\s*([^*]+?)\s*\*/\s*=\s*\{\s*isa = PBXNativeTarget;(.*?)\n[ \t]*\};", text, re.S))
-          print("Found targets:", [m.group(2).strip() for m in targets])
-
-          for m in targets:
-              t_uuid, t_name, t_body = m.group(1), m.group(2).strip(), m.group(3)
-              sp_m = re.search(r"([A-F0-9]{24})\s*/\*\s*Sources\s*\*/", t_body)
-              if sp_m:
-                  sp_uuid = sp_m.group(1)
-                  sp_re = re.compile(rf"({sp_uuid}\s*/\*\s*Sources\s*\*/\s*=\s*\{{.*?files = \(\n)(.*?)(\n[ \t]*\);)", re.S)
-                  sp_block = sp_re.search(text)
-                  if sp_block:
-                      has_npc = "NowPlayingBottomControls.swift" in sp_block.group(2)
-                      print(f"Target '{t_name}' Sources ({sp_uuid}) has NowPlayingBottomControls: {has_npc}")
-                      if not has_npc and "Widget" not in t_name and "Test" not in t_name and npc_file_ref:
-                          new_bf_uuid = uuid.uuid4().hex[:24].upper()
-                          bf_line = f"\t\t{new_bf_uuid} /* NowPlayingBottomControls.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {npc_file_ref.group(1)} /* NowPlayingBottomControls.swift */; }};\n"
-                          text = text.replace("/* Begin PBXBuildFile section */\n", "/* Begin PBXBuildFile section */\n" + bf_line, 1)
-                          sp_block2 = sp_re.search(text)
-                          entry = f"\t\t\t\t{new_bf_uuid} /* NowPlayingBottomControls.swift in Sources */,\n"
-                          text = text[:sp_block2.start(2)] + entry + sp_block2.group(2) + text[sp_block2.end(2):]
-                          print(f"ADDED NowPlayingBottomControls.swift to '{t_name}'!")
-
+          # Remove AppIcon.icon
           icon_dirs = glob.glob("**/AppIcon.icon", recursive=True)
           src_img = None
           for d in icon_dirs:
@@ -76,12 +46,46 @@ workflows:
                   if not any(line.strip().startswith(uid) and (line.strip().endswith(",") or line.strip().endswith(";")) for uid in drop_ids)
               )
 
+          # Find @main entry file & merge NowPlayingBottomControls.swift into it
+          app_entry = None
+          for sw in glob.glob("SwingMusic/**/*.swift", recursive=True):
+              with open(sw, "r", encoding="utf-8") as f:
+                  if "@main" in f.read():
+                      app_entry = sw
+                      break
+
+          npc_paths = glob.glob("**/NowPlayingBottomControls.swift", recursive=True)
+          print("Merging NowPlayingBottomControls from:", npc_paths, "into:", app_entry)
+          if npc_paths and app_entry:
+              with open(npc_paths[0], "r", encoding="utf-8") as f:
+                  npc_src = f.read()
+              npc_imports, npc_body = [], []
+              for ln in npc_src.splitlines(keepends=True):
+                  if re.match(r"^\s*import\s+\w+", ln):
+                      npc_imports.append(ln.strip())
+                  else:
+                      npc_body.append(ln)
+              with open(app_entry, "r", encoding="utf-8") as f:
+                  app_src = f.read()
+              for imp in npc_imports:
+                  if imp not in app_src:
+                      app_src = imp + "\n" + app_src
+              app_src = app_src + "\n// --- Merged NowPlayingBottomControls ---\n" + "".join(npc_body) + "\n"
+              with open(app_entry, "w", encoding="utf-8") as f:
+                  f.write(app_src)
+              # Remove original NowPlayingBottomControls.swift from Sources to prevent duplicates
+              text = "".join(
+                  ln for ln in text.splitlines(keepends=True)
+                  if "00EBAD8D822788E44BCE7F15" not in ln
+              )
+
           with open(pbx_path, "w", encoding="utf-8") as f:
               f.write(text)
 
           for d in icon_dirs:
               shutil.rmtree(d, ignore_errors=True)
 
+          # Create classic AppIcon.appiconset
           xcassets_list = glob.glob("**/Assets.xcassets", recursive=True)
           xcassets = xcassets_list[0] if xcassets_list else "SwingMusic/Assets.xcassets"
           appiconset = os.path.join(xcassets, "AppIcon.appiconset")
@@ -103,12 +107,10 @@ workflows:
           with open(os.path.join(appiconset, "Contents.json"), "w", encoding="utf-8") as f:
               json.dump({"images": [{"filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}], "info": {"author": "xcode", "version": 1}}, f, indent=2)
 
-          app_entry = None
+          # Patch iOS 26 APIs across all Swift files
           for sw in glob.glob("SwingMusic/**/*.swift", recursive=True):
               with open(sw, "r", encoding="utf-8") as f:
                   src = f.read()
-              if "@main" in src:
-                  app_entry = sw
               new_src = src
               new_src = new_src.replace(".glassEffect(", ".compatGlassEffect(")
               new_src = new_src.replace(".glassEffectID(", ".compatGlassEffectID(")
@@ -119,12 +121,11 @@ workflows:
               new_src = new_src.replace(".tabBarMinimizeBehavior(", ".compatTabBarMinimizeBehavior(")
               new_src = re.sub(r"role:\s*\.confirm\b", "role: nil", new_src)
               if new_src != src:
+                  print("Patched iOS 26 API in:", sw)
                   with open(sw, "w", encoding="utf-8") as f:
                       f.write(new_src)
 
           compat_code = """
-          import SwiftUI
-
           enum CompatTabBarBehavior {
               case automatic, never, onScrollDown
           }
@@ -213,12 +214,8 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             archive > build.log 2>&1; then
-            echo "=== DIAG ==="
-            cat diag.txt
             echo "=== ALL UNIQUE ERRORS ==="
             grep "error:" build.log | sort -u | head -n 60
-            echo "=== TAIL BUILD LOG ==="
-            tail -n 30 build.log
             exit 1
           fi
 
