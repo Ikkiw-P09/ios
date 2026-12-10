@@ -1,0 +1,60 @@
+workflows:
+  ios-unsigned:
+    name: Swing Music Unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: 26.5
+      vars:
+        TARGET_IOS: "17.0"
+    scripts:
+      - name: Patch, Build Unsigned App & Package IPA
+        script: |
+          echo "Target iOS: $TARGET_IOS"
+          sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = ${TARGET_IOS};/g" SwingMusicApp.xcodeproj/project.pbxproj
+
+          INFO_JSON=$(xcodebuild -project SwingMusicApp.xcodeproj -list -json)
+          echo "$INFO_JSON"
+          SCHEME=$(echo "$INFO_JSON" | jq -r '.project.schemes[]? | select(test("Widget|Test"; "i") | not)' | head -n 1)
+          echo "Detected SCHEME: $SCHEME"
+
+          if [ -n "$SCHEME" ]; then
+            xcodebuild \
+              -project SwingMusicApp.xcodeproj \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              IPHONEOS_DEPLOYMENT_TARGET="$TARGET_IOS" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          else
+            TARGET=$(echo "$INFO_JSON" | jq -r '.project.targets[]? | select(test("Widget|Test"; "i") | not)' | head -n 1)
+            echo "Fallback TARGET: $TARGET"
+            xcodebuild \
+              -project SwingMusicApp.xcodeproj \
+              -target "$TARGET" \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              IPHONEOS_DEPLOYMENT_TARGET="$TARGET_IOS" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          fi
+
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app bundle found!"
+            ls -la build/Build/Products/Release-iphoneos || true
+            exit 1
+          fi
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r "SwingMusic-iOS-${TARGET_IOS}-unsigned.ipa" Payload
+    artifacts:
+      - "*.ipa"
