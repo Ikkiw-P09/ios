@@ -8,53 +8,88 @@ workflows:
       vars:
         TARGET_IOS: "17.0"
     scripts:
-      - name: Patch, Build Unsigned App & Package IPA
+      - name: Patch, Strip Widget, Archive & Package IPA
         script: |
+          set -eo pipefail
           echo "Target iOS: $TARGET_IOS"
-          sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = ${TARGET_IOS};/g" SwingMusicApp.xcodeproj/project.pbxproj
+
+          python3 - <<'EOF'
+          import os, re
+
+          path = "SwingMusicApp.xcodeproj/project.pbxproj"
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          target_ios = os.environ["TARGET_IOS"]
+          text = re.sub(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", f"IPHONEOS_DEPLOYMENT_TARGET = {target_ios};", text)
+
+          widget_targets = []
+          for m in re.finditer(r"([A-F0-9]{24})\s*(?:/\*.*?\*/)?\s*=\s*\{\s*isa = PBXNativeTarget;(.*?)\n\t\t\};", text, re.S):
+              if "Widget" in m.group(0) or "app-extension" in m.group(2):
+                  widget_targets.append(m.group(1))
+          print("Widget targets:", widget_targets)
+
+          dep_uuids = set()
+          for wt in widget_targets:
+              for m in re.finditer(rf"([A-F0-9]{{24}})\s*(?:/\*.*?\*/)?\s*=\s*\{{\s*isa = PBXTargetDependency;[^}}]*?target = {wt}\b", text, re.S):
+                  dep_uuids.add(m.group(1))
+
+          appex_refs = re.findall(r"([A-F0-9]{24})\s*/\*[^*]*\.appex[^*]*\*/\s*=\s*\{\s*isa = PBXFileReference;", text)
+          build_uuids = set()
+          for ar in appex_refs:
+              for m in re.finditer(rf"([A-F0-9]{{24}})\s*(?:/\*.*?\*/)?\s*=\s*\{{\s*isa = PBXBuildFile;[^}}]*?fileRef = {ar}\b", text, re.S):
+                  build_uuids.add(m.group(1))
+
+          remove_ids = dep_uuids | build_uuids
+          print("Removing dependency/embed UUIDs:", remove_ids)
+          if remove_ids:
+              new_lines = []
+              for line in text.splitlines(keepends=True):
+                  s = line.strip()
+                  if any(s.startswith(uid) and s.endswith(",") for uid in remove_ids):
+                      print("Removed:", s)
+                      continue
+                  new_lines.append(line)
+              text = "".join(new_lines)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(text)
+          EOF
 
           INFO_JSON=$(xcodebuild -project SwingMusicApp.xcodeproj -list -json)
-          echo "$INFO_JSON"
           SCHEME=$(echo "$INFO_JSON" | jq -r '.project.schemes[]? | select(test("Widget|Test"; "i") | not)' | head -n 1)
           echo "Detected SCHEME: $SCHEME"
 
-          if [ -n "$SCHEME" ]; then
-            xcodebuild \
-              -project SwingMusicApp.xcodeproj \
-              -scheme "$SCHEME" \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              IPHONEOS_DEPLOYMENT_TARGET="$TARGET_IOS" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              build
-          else
-            TARGET=$(echo "$INFO_JSON" | jq -r '.project.targets[]? | select(test("Widget|Test"; "i") | not)' | head -n 1)
-            echo "Fallback TARGET: $TARGET"
-            xcodebuild \
-              -project SwingMusicApp.xcodeproj \
-              -target "$TARGET" \
-              -configuration Release \
-              -sdk iphoneos \
-              -derivedDataPath build \
-              IPHONEOS_DEPLOYMENT_TARGET="$TARGET_IOS" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              build
-          fi
-
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "No .app bundle found!"
-            ls -la build/Build/Products/Release-iphoneos || true
+          if ! xcodebuild \
+            -project SwingMusicApp.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/SwingMusic.xcarchive \
+            IPHONEOS_DEPLOYMENT_TARGET="$TARGET_IOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive > build.log 2>&1; then
+            echo "=== XCODEBUILD FAILED - ERRORS ==="
+            grep -n -C 2 "error:" build.log | head -n 80 || tail -n 60 build.log
             exit 1
           fi
 
+          APP_PATH=$(find build/SwingMusic.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ] || [ ! -f "$APP_PATH/Info.plist" ]; then
+            echo "Error: Valid .app with Info.plist not found!"
+            exit 1
+          fi
+
+          echo "Found valid app: $APP_PATH"
+          du -sh "$APP_PATH"
+          plutil -p "$APP_PATH/Info.plist" | head -n 40
+
           mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -r "SwingMusic-iOS-${TARGET_IOS}-unsigned.ipa" Payload
+          ditto "$APP_PATH" "Payload/$(basename "$APP_PATH")"
+          rm -rf "Payload/$(basename "$APP_PATH")/PlugIns"
+          xattr -cr Payload
+          COPYFILE_DISABLE=1 zip -r -y "SwingMusic-iOS-${TARGET_IOS}-unsigned.ipa" Payload
     artifacts:
       - "*.ipa"
