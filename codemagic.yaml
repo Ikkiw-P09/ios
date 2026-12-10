@@ -11,10 +11,13 @@ workflows:
       - name: Patch Target, Fix Membership, Compat iOS 18, Archive & Package IPA
         script: |
           set -eo pipefail
-          echo "Target iOS: $TARGET_IOS"
-          find . -iname "*NowPlayingBottomControls*"
+          {
+            echo "Target iOS: $TARGET_IOS"
+            echo "--- FIND FILE ---"
+            find . -iname "*NowPlayingBottomControls*"
+          } > diag.txt
 
-          python3 - <<'EOF'
+          python3 - <<'EOF' >> diag.txt
           import os, re, glob, shutil, json, subprocess, zlib, struct, uuid
 
           pbx_path = "SwingMusicApp.xcodeproj/project.pbxproj"
@@ -24,18 +27,23 @@ workflows:
           target_ios = os.environ["TARGET_IOS"]
           text = re.sub(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", f"IPHONEOS_DEPLOYMENT_TARGET = {target_ios};", text)
 
-          # Check & fix NowPlayingBottomControls.swift target membership
+          # Debug & fix NowPlayingBottomControls.swift membership
           npc_file_ref = re.search(r"([A-F0-9]{24})\s*/\*\s*NowPlayingBottomControls\.swift\s*\*/\s*=\s*\{\s*isa = PBXFileReference;", text)
-          for m in re.finditer(r"([A-F0-9]{24})\s*/\*\s*([^*]+?)\s*\*/\s*=\s*\{\s*isa = PBXNativeTarget;(.*?)\n\t\t\};", text, re.S):
+          print("npc_file_ref:", npc_file_ref.group(1) if npc_file_ref else None)
+
+          targets = list(re.finditer(r"([A-F0-9]{24})\s*/\*\s*([^*]+?)\s*\*/\s*=\s*\{\s*isa = PBXNativeTarget;(.*?)\n[ \t]*\};", text, re.S))
+          print("Found targets:", [m.group(2).strip() for m in targets])
+
+          for m in targets:
               t_uuid, t_name, t_body = m.group(1), m.group(2).strip(), m.group(3)
               sp_m = re.search(r"([A-F0-9]{24})\s*/\*\s*Sources\s*\*/", t_body)
               if sp_m:
                   sp_uuid = sp_m.group(1)
-                  sp_re = re.compile(rf"({sp_uuid}\s*/\*\s*Sources\s*\*/\s*=\s*\{{.*?files = \(\n)(.*?)(\n\t\t\t\);)", re.S)
+                  sp_re = re.compile(rf"({sp_uuid}\s*/\*\s*Sources\s*\*/\s*=\s*\{{.*?files = \(\n)(.*?)(\n[ \t]*\);)", re.S)
                   sp_block = sp_re.search(text)
                   if sp_block:
                       has_npc = "NowPlayingBottomControls.swift" in sp_block.group(2)
-                      print(f"Target '{t_name}' Sources has NowPlayingBottomControls: {has_npc}")
+                      print(f"Target '{t_name}' Sources ({sp_uuid}) has NowPlayingBottomControls: {has_npc}")
                       if not has_npc and "Widget" not in t_name and "Test" not in t_name and npc_file_ref:
                           new_bf_uuid = uuid.uuid4().hex[:24].upper()
                           bf_line = f"\t\t{new_bf_uuid} /* NowPlayingBottomControls.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {npc_file_ref.group(1)} /* NowPlayingBottomControls.swift */; }};\n"
@@ -43,7 +51,7 @@ workflows:
                           sp_block2 = sp_re.search(text)
                           entry = f"\t\t\t\t{new_bf_uuid} /* NowPlayingBottomControls.swift in Sources */,\n"
                           text = text[:sp_block2.start(2)] + entry + sp_block2.group(2) + text[sp_block2.end(2):]
-                          print(f"Added NowPlayingBottomControls.swift to '{t_name}' Sources!")
+                          print(f"ADDED NowPlayingBottomControls.swift to '{t_name}'!")
 
           icon_dirs = glob.glob("**/AppIcon.icon", recursive=True)
           src_img = None
@@ -111,7 +119,6 @@ workflows:
               new_src = new_src.replace(".tabBarMinimizeBehavior(", ".compatTabBarMinimizeBehavior(")
               new_src = re.sub(r"role:\s*\.confirm\b", "role: nil", new_src)
               if new_src != src:
-                  print("Patched iOS 26 API in:", sw)
                   with open(sw, "w", encoding="utf-8") as f:
                       f.write(new_src)
 
@@ -194,7 +201,6 @@ workflows:
 
           INFO_JSON=$(xcodebuild -project SwingMusicApp.xcodeproj -list -json)
           SCHEME=$(echo "$INFO_JSON" | jq -r '.project.schemes[]? | select(test("Widget|Test"; "i") | not)' | head -n 1)
-          echo "Detected SCHEME: $SCHEME"
 
           if ! xcodebuild \
             -project SwingMusicApp.xcodeproj \
@@ -207,10 +213,12 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             archive > build.log 2>&1; then
+            echo "=== DIAG ==="
+            cat diag.txt
             echo "=== ALL UNIQUE ERRORS ==="
             grep "error:" build.log | sort -u | head -n 60
-            echo "=== NowPlayingBottomControls IN LOG ==="
-            grep -n -C 2 "NowPlayingBottomControls" build.log | head -n 40 || true
+            echo "=== TAIL BUILD LOG ==="
+            tail -n 30 build.log
             exit 1
           fi
 
