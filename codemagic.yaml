@@ -8,11 +8,84 @@ workflows:
       vars:
         TARGET_IOS: "18.0"
     scripts:
-      - name: Patch, Archive & Package Clean IPA
+      - name: Patch Target, Replace .icon, Archive & Package IPA
         script: |
           set -eo pipefail
           echo "Target iOS: $TARGET_IOS"
-          sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;/IPHONEOS_DEPLOYMENT_TARGET = ${TARGET_IOS};/g" SwingMusicApp.xcodeproj/project.pbxproj
+
+          python3 - <<'EOF'
+          import os, re, glob, shutil, json, subprocess, zlib, struct
+
+          pbx_path = "SwingMusicApp.xcodeproj/project.pbxproj"
+          with open(pbx_path, "r", encoding="utf-8") as f:
+              text = f.read()
+
+          target_ios = os.environ["TARGET_IOS"]
+          text = re.sub(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", f"IPHONEOS_DEPLOYMENT_TARGET = {target_ios};", text)
+
+          icon_dirs = glob.glob("**/AppIcon.icon", recursive=True)
+          print("Found AppIcon.icon:", icon_dirs)
+
+          src_img = None
+          for d in icon_dirs:
+              for ext in ("*.png", "*.jpg", "*.jpeg"):
+                  found = glob.glob(os.path.join(d, "**", ext), recursive=True)
+                  if found:
+                      src_img = found[0]
+                      break
+              if src_img:
+                  break
+          print("Source icon image:", src_img)
+
+          file_refs = re.findall(r"([A-F0-9]{24})\s*/\*\s*AppIcon\.icon\s*\*/\s*=\s*\{\s*isa = PBXFileReference;", text)
+          build_refs = []
+          for fr in file_refs:
+              build_refs += re.findall(rf"([A-F0-9]{{24}})\s*(?:/\*.*?\*/)?\s*=\s*\{{\s*isa = PBXBuildFile;[^}}]*?fileRef = {fr}\b", text, re.S)
+
+          drop_ids = set(file_refs + build_refs)
+          print("Dropping AppIcon.icon UUIDs:", drop_ids)
+          if drop_ids:
+              new_lines = []
+              for line in text.splitlines(keepends=True):
+                  s = line.strip()
+                  if any(s.startswith(uid) and (s.endswith(",") or s.endswith(";")) for uid in drop_ids):
+                      print("Removed:", s)
+                      continue
+                  new_lines.append(line)
+              text = "".join(new_lines)
+
+          with open(pbx_path, "w", encoding="utf-8") as f:
+              f.write(text)
+
+          for d in icon_dirs:
+              shutil.rmtree(d, ignore_errors=True)
+
+          xcassets_list = glob.glob("**/Assets.xcassets", recursive=True)
+          xcassets = xcassets_list[0] if xcassets_list else "SwingMusic/Assets.xcassets"
+          appiconset = os.path.join(xcassets, "AppIcon.appiconset")
+          os.makedirs(appiconset, exist_ok=True)
+          out_png = os.path.join(appiconset, "AppIcon.png")
+
+          if src_img:
+              subprocess.run(["sips", "-s", "format", "png", "-z", "1024", "1024", src_img, "--out", out_png], check=False)
+
+          if not os.path.exists(out_png) or os.path.getsize(out_png) < 100:
+              w, h = 1024, 1024
+              raw = b"".join(b"\x00" + (b"\x14\x14\x18" * w) for _ in range(h))
+              def chunk(tag, data):
+                  return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+              with open(out_png, "wb") as f:
+                  f.write(png)
+
+          contents = {
+              "images": [{"filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+              "info": {"author": "xcode", "version": 1}
+          }
+          with open(os.path.join(appiconset, "Contents.json"), "w", encoding="utf-8") as f:
+              json.dump(contents, f, indent=2)
+          print("Created AppIcon.appiconset in:", appiconset)
+          EOF
 
           INFO_JSON=$(xcodebuild -project SwingMusicApp.xcodeproj -list -json)
           SCHEME=$(echo "$INFO_JSON" | jq -r '.project.schemes[]? | select(test("Widget|Test"; "i") | not)' | head -n 1)
