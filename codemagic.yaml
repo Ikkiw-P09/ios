@@ -8,19 +8,14 @@ workflows:
       vars:
         TARGET_IOS: "18.0"
     scripts:
-      - name: Patch Target, Compat iOS 18, Archive & Package IPA
+      - name: Patch Target, Fix Membership, Compat iOS 18, Archive & Package IPA
         script: |
           set -eo pipefail
           echo "Target iOS: $TARGET_IOS"
-
-          echo "=== CHECK NowPlayingBottomControls ==="
-          find . -iname "*NowPlayingBottomControls*" -exec head -n 50 {} + || true
-          grep -n "NowPlayingBottomControls" SwingMusicApp.xcodeproj/project.pbxproj || true
-          echo "=== CHECK EqualizerSheet line 210-225 ==="
-          sed -n '210,225p' SwingMusic/Views/NowPlaying/EqualizerSheet.swift || true
+          find . -iname "*NowPlayingBottomControls*"
 
           python3 - <<'EOF'
-          import os, re, glob, shutil, json, subprocess, zlib, struct
+          import os, re, glob, shutil, json, subprocess, zlib, struct, uuid
 
           pbx_path = "SwingMusicApp.xcodeproj/project.pbxproj"
           with open(pbx_path, "r", encoding="utf-8") as f:
@@ -28,6 +23,27 @@ workflows:
 
           target_ios = os.environ["TARGET_IOS"]
           text = re.sub(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", f"IPHONEOS_DEPLOYMENT_TARGET = {target_ios};", text)
+
+          # Check & fix NowPlayingBottomControls.swift target membership
+          npc_file_ref = re.search(r"([A-F0-9]{24})\s*/\*\s*NowPlayingBottomControls\.swift\s*\*/\s*=\s*\{\s*isa = PBXFileReference;", text)
+          for m in re.finditer(r"([A-F0-9]{24})\s*/\*\s*([^*]+?)\s*\*/\s*=\s*\{\s*isa = PBXNativeTarget;(.*?)\n\t\t\};", text, re.S):
+              t_uuid, t_name, t_body = m.group(1), m.group(2).strip(), m.group(3)
+              sp_m = re.search(r"([A-F0-9]{24})\s*/\*\s*Sources\s*\*/", t_body)
+              if sp_m:
+                  sp_uuid = sp_m.group(1)
+                  sp_re = re.compile(rf"({sp_uuid}\s*/\*\s*Sources\s*\*/\s*=\s*\{{.*?files = \(\n)(.*?)(\n\t\t\t\);)", re.S)
+                  sp_block = sp_re.search(text)
+                  if sp_block:
+                      has_npc = "NowPlayingBottomControls.swift" in sp_block.group(2)
+                      print(f"Target '{t_name}' Sources has NowPlayingBottomControls: {has_npc}")
+                      if not has_npc and "Widget" not in t_name and "Test" not in t_name and npc_file_ref:
+                          new_bf_uuid = uuid.uuid4().hex[:24].upper()
+                          bf_line = f"\t\t{new_bf_uuid} /* NowPlayingBottomControls.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {npc_file_ref.group(1)} /* NowPlayingBottomControls.swift */; }};\n"
+                          text = text.replace("/* Begin PBXBuildFile section */\n", "/* Begin PBXBuildFile section */\n" + bf_line, 1)
+                          sp_block2 = sp_re.search(text)
+                          entry = f"\t\t\t\t{new_bf_uuid} /* NowPlayingBottomControls.swift in Sources */,\n"
+                          text = text[:sp_block2.start(2)] + entry + sp_block2.group(2) + text[sp_block2.end(2):]
+                          print(f"Added NowPlayingBottomControls.swift to '{t_name}' Sources!")
 
           icon_dirs = glob.glob("**/AppIcon.icon", recursive=True)
           src_img = None
@@ -193,6 +209,8 @@ workflows:
             archive > build.log 2>&1; then
             echo "=== ALL UNIQUE ERRORS ==="
             grep "error:" build.log | sort -u | head -n 60
+            echo "=== NowPlayingBottomControls IN LOG ==="
+            grep -n -C 2 "NowPlayingBottomControls" build.log | head -n 40 || true
             exit 1
           fi
 
