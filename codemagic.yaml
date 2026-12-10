@@ -8,7 +8,7 @@ workflows:
       vars:
         TARGET_IOS: "18.0"
     scripts:
-      - name: Patch Target, Replace .icon, Archive & Package IPA
+      - name: Patch Target, Compat iOS 18 Glass, Archive & Package IPA
         script: |
           set -eo pipefail
           echo "Target iOS: $TARGET_IOS"
@@ -16,6 +16,7 @@ workflows:
           python3 - <<'EOF'
           import os, re, glob, shutil, json, subprocess, zlib, struct
 
+          # 1. Patch deployment target & remove AppIcon.icon
           pbx_path = "SwingMusicApp.xcodeproj/project.pbxproj"
           with open(pbx_path, "r", encoding="utf-8") as f:
               text = f.read()
@@ -24,8 +25,6 @@ workflows:
           text = re.sub(r"IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;", f"IPHONEOS_DEPLOYMENT_TARGET = {target_ios};", text)
 
           icon_dirs = glob.glob("**/AppIcon.icon", recursive=True)
-          print("Found AppIcon.icon:", icon_dirs)
-
           src_img = None
           for d in icon_dirs:
               for ext in ("*.png", "*.jpg", "*.jpeg"):
@@ -35,7 +34,6 @@ workflows:
                       break
               if src_img:
                   break
-          print("Source icon image:", src_img)
 
           file_refs = re.findall(r"([A-F0-9]{24})\s*/\*\s*AppIcon\.icon\s*\*/\s*=\s*\{\s*isa = PBXFileReference;", text)
           build_refs = []
@@ -43,16 +41,11 @@ workflows:
               build_refs += re.findall(rf"([A-F0-9]{{24}})\s*(?:/\*.*?\*/)?\s*=\s*\{{\s*isa = PBXBuildFile;[^}}]*?fileRef = {fr}\b", text, re.S)
 
           drop_ids = set(file_refs + build_refs)
-          print("Dropping AppIcon.icon UUIDs:", drop_ids)
           if drop_ids:
-              new_lines = []
-              for line in text.splitlines(keepends=True):
-                  s = line.strip()
-                  if any(s.startswith(uid) and (s.endswith(",") or s.endswith(";")) for uid in drop_ids):
-                      print("Removed:", s)
-                      continue
-                  new_lines.append(line)
-              text = "".join(new_lines)
+              text = "".join(
+                  line for line in text.splitlines(keepends=True)
+                  if not any(line.strip().startswith(uid) and (line.strip().endswith(",") or line.strip().endswith(";")) for uid in drop_ids)
+              )
 
           with open(pbx_path, "w", encoding="utf-8") as f:
               f.write(text)
@@ -60,6 +53,7 @@ workflows:
           for d in icon_dirs:
               shutil.rmtree(d, ignore_errors=True)
 
+          # 2. Create classic AppIcon.appiconset
           xcassets_list = glob.glob("**/Assets.xcassets", recursive=True)
           xcassets = xcassets_list[0] if xcassets_list else "SwingMusic/Assets.xcassets"
           appiconset = os.path.join(xcassets, "AppIcon.appiconset")
@@ -78,13 +72,98 @@ workflows:
               with open(out_png, "wb") as f:
                   f.write(png)
 
-          contents = {
-              "images": [{"filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
-              "info": {"author": "xcode", "version": 1}
-          }
           with open(os.path.join(appiconset, "Contents.json"), "w", encoding="utf-8") as f:
-              json.dump(contents, f, indent=2)
-          print("Created AppIcon.appiconset in:", appiconset)
+              json.dump({"images": [{"filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}], "info": {"author": "xcode", "version": 1}}, f, indent=2)
+
+          # 3. Replace iOS 26 Glass APIs in Swift files & inject iOS 18 compat layer
+          app_entry = None
+          for sw in glob.glob("SwingMusic/**/*.swift", recursive=True):
+              with open(sw, "r", encoding="utf-8") as f:
+                  src = f.read()
+              if "@main" in src:
+                  app_entry = sw
+              new_src = src
+              new_src = new_src.replace(".glassEffect(", ".compatGlassEffect(")
+              new_src = new_src.replace(".glassEffectID(", ".compatGlassEffectID(")
+              new_src = new_src.replace(".glassEffectUnion(", ".compatGlassEffectUnion(")
+              new_src = new_src.replace("GlassEffectContainer", "CompatGlassEffectContainer")
+              new_src = new_src.replace(".buttonStyle(.glassProminent)", ".buttonStyle(.borderedProminent)")
+              new_src = new_src.replace(".buttonStyle(.glass)", ".buttonStyle(.bordered)")
+              if new_src != src:
+                  print("Patched iOS 26 Glass API in:", sw)
+                  with open(sw, "w", encoding="utf-8") as f:
+                      f.write(new_src)
+
+          compat_code = """
+          import SwiftUI
+
+          struct CompatGlass {
+              var isClear: Bool = false
+              var tintColor: Color? = nil
+
+              static var regular: CompatGlass { CompatGlass() }
+              static var clear: CompatGlass { CompatGlass(isClear: true) }
+              static var identity: CompatGlass { CompatGlass(isClear: true) }
+
+              func tint(_ color: Color?) -> CompatGlass {
+                  var copy = self
+                  copy.tintColor = color
+                  return copy
+              }
+
+              func interactive(_ isEnabled: Bool = true) -> CompatGlass {
+                  self
+              }
+          }
+
+          struct CompatGlassEffectContainer<Content: View>: View {
+              let spacing: CGFloat?
+              let content: Content
+
+              init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+                  self.spacing = spacing
+                  self.content = content()
+              }
+
+              var body: some View {
+                  content
+              }
+          }
+
+          extension View {
+              @ViewBuilder
+              func compatGlassEffect(_ glass: CompatGlass = .regular) -> some View {
+                  self.compatGlassEffect(glass, in: Capsule())
+              }
+
+              @ViewBuilder
+              func compatGlassEffect<S: Shape>(_ glass: CompatGlass = .regular, in shape: S) -> some View {
+                  if let tint = glass.tintColor {
+                      self.background(tint.opacity(0.28), in: shape)
+                          .background(.ultraThinMaterial, in: shape)
+                  } else if glass.isClear {
+                      self.background(.thinMaterial.opacity(0.6), in: shape)
+                  } else {
+                      self.background(.ultraThinMaterial, in: shape)
+                  }
+              }
+
+              func compatGlassEffectID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+                  self
+              }
+
+              func compatGlassEffectUnion<ID: Hashable & Sendable>(id: ID, namespace: Namespace.ID) -> some View {
+                  self
+              }
+          }
+          """
+
+          if app_entry:
+              print("Injecting CompatGlass into:", app_entry)
+              with open(app_entry, "a", encoding="utf-8") as f:
+                  f.write("\n" + compat_code + "\n")
+          else:
+              print("WARNING: Could not find @main file!")
           EOF
 
           INFO_JSON=$(xcodebuild -project SwingMusicApp.xcodeproj -list -json)
@@ -102,8 +181,8 @@ workflows:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             archive > build.log 2>&1; then
-            echo "=== XCODEBUILD FAILED - ERRORS ==="
-            grep -n -C 2 "error:" build.log | head -n 80 || tail -n 60 build.log
+            echo "=== ALL UNIQUE ERRORS ==="
+            grep "error:" build.log | sort -u | head -n 60
             exit 1
           fi
 
