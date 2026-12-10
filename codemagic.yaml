@@ -8,15 +8,20 @@ workflows:
       vars:
         TARGET_IOS: "18.0"
     scripts:
-      - name: Patch Target, Compat iOS 18 Glass, Archive & Package IPA
+      - name: Patch Target, Compat iOS 18, Archive & Package IPA
         script: |
           set -eo pipefail
           echo "Target iOS: $TARGET_IOS"
 
+          echo "=== CHECK NowPlayingBottomControls ==="
+          find . -iname "*NowPlayingBottomControls*" -exec head -n 50 {} + || true
+          grep -n "NowPlayingBottomControls" SwingMusicApp.xcodeproj/project.pbxproj || true
+          echo "=== CHECK EqualizerSheet line 210-225 ==="
+          sed -n '210,225p' SwingMusic/Views/NowPlaying/EqualizerSheet.swift || true
+
           python3 - <<'EOF'
           import os, re, glob, shutil, json, subprocess, zlib, struct
 
-          # 1. Patch deployment target & remove AppIcon.icon
           pbx_path = "SwingMusicApp.xcodeproj/project.pbxproj"
           with open(pbx_path, "r", encoding="utf-8") as f:
               text = f.read()
@@ -53,7 +58,6 @@ workflows:
           for d in icon_dirs:
               shutil.rmtree(d, ignore_errors=True)
 
-          # 2. Create classic AppIcon.appiconset
           xcassets_list = glob.glob("**/Assets.xcassets", recursive=True)
           xcassets = xcassets_list[0] if xcassets_list else "SwingMusic/Assets.xcassets"
           appiconset = os.path.join(xcassets, "AppIcon.appiconset")
@@ -75,7 +79,6 @@ workflows:
           with open(os.path.join(appiconset, "Contents.json"), "w", encoding="utf-8") as f:
               json.dump({"images": [{"filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}], "info": {"author": "xcode", "version": 1}}, f, indent=2)
 
-          # 3. Replace iOS 26 Glass APIs in Swift files & inject iOS 18 compat layer
           app_entry = None
           for sw in glob.glob("SwingMusic/**/*.swift", recursive=True):
               with open(sw, "r", encoding="utf-8") as f:
@@ -89,13 +92,19 @@ workflows:
               new_src = new_src.replace("GlassEffectContainer", "CompatGlassEffectContainer")
               new_src = new_src.replace(".buttonStyle(.glassProminent)", ".buttonStyle(.borderedProminent)")
               new_src = new_src.replace(".buttonStyle(.glass)", ".buttonStyle(.bordered)")
+              new_src = new_src.replace(".tabBarMinimizeBehavior(", ".compatTabBarMinimizeBehavior(")
+              new_src = re.sub(r"role:\s*\.confirm\b", "role: nil", new_src)
               if new_src != src:
-                  print("Patched iOS 26 Glass API in:", sw)
+                  print("Patched iOS 26 API in:", sw)
                   with open(sw, "w", encoding="utf-8") as f:
                       f.write(new_src)
 
           compat_code = """
           import SwiftUI
+
+          enum CompatTabBarBehavior {
+              case automatic, never, onScrollDown
+          }
 
           struct CompatGlass {
               var isClear: Bool = false
@@ -131,6 +140,10 @@ workflows:
           }
 
           extension View {
+              func compatTabBarMinimizeBehavior(_ behavior: CompatTabBarBehavior) -> some View {
+                  self
+              }
+
               @ViewBuilder
               func compatGlassEffect(_ glass: CompatGlass = .regular) -> some View {
                   self.compatGlassEffect(glass, in: Capsule())
@@ -159,11 +172,8 @@ workflows:
           """
 
           if app_entry:
-              print("Injecting CompatGlass into:", app_entry)
               with open(app_entry, "a", encoding="utf-8") as f:
                   f.write("\n" + compat_code + "\n")
-          else:
-              print("WARNING: Could not find @main file!")
           EOF
 
           INFO_JSON=$(xcodebuild -project SwingMusicApp.xcodeproj -list -json)
