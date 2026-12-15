@@ -24,7 +24,7 @@ workflows:
 
           # Remove AppIcon.icon
           icon_dirs = glob.glob("**/AppIcon.icon", recursive=True)
-          src_img = None
+          src_img = "github/images/icon.png"
           for d in icon_dirs:
               for ext in ("*.png", "*.jpg", "*.jpeg"):
                   found = glob.glob(os.path.join(d, "**", ext), recursive=True)
